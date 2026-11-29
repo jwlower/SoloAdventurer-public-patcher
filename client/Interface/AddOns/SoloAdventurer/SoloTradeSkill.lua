@@ -6,6 +6,9 @@
 --    piece as a reagent, listed in ReforgeRecipes.lua; Reforged / Retooled / Restrung by name) are pulled out of
 --    their usual headers into these two, at the end of their expansion and closed by default: Dungeon Forged when
 --    the piece is a drop, Reforged when a profession makes it.
+--  - Categories: Enchanting recipes sit under their slot (Weapon, Bracers, Ring...) or type (Research, Shatter,
+--    Oils, Rods...), Alchemy's element transmutes under Elemental Transmutation (SoloAdventurerRecipeCategory in
+--    ReforgeRecipes.lua); SoloAdventurerCategoryOrder orders them among the profession's own headers.
 --  - "Skill-ups" checkbox: hide grey recipes that can no longer raise the skill.
 -- Works by remapping the trade skill list indexes the Blizzard UI asks for, so the stock window draws it. The real
 -- headers are kept open (a closed one hides its recipes from the list) and only the virtual ones are shown.
@@ -71,6 +74,15 @@ local function GroupOf(name)
     end
 end
 
+local function CategoryOf(name)
+    return SoloAdventurerRecipeCategory and SoloAdventurerRecipeCategory[name]
+end
+
+local function CategoryOrder(title, position)
+    local order = SoloAdventurerCategoryOrder and SoloAdventurerCategoryOrder[title]
+    return order or (100 + position)
+end
+
 local function ExpansionOf(name)
     return SoloAdventurerRecipeExpansion and SoloAdventurerRecipeExpansion[name] or 0
 end
@@ -118,8 +130,11 @@ local function Rebuild()
         elseif name and not (skillUpsOnly and kind == "trivial") then
             local exp = ExpansionOf(name)
             local group = GroupOf(name)
+            local category = CategoryOf(name)
             local section = group and Section(exp, group, group == "dungeon" and GROUPS[1].title or GROUPS[2].title, true)
+                or category and Section(exp, "c:" .. category, category)
                 or Section(exp, "h:" .. header, header)
+            section.categorized = section.categorized or (not group and category ~= nil)
             table.insert(section.recipes, i)
         end
     end
@@ -129,11 +144,13 @@ local function Rebuild()
         if list then
             -- the profession's own headers first, then Dungeon Forged and Reforged
             local ordered = {}
-            for _, section in ipairs(list) do
+            for position, section in ipairs(list) do
                 if not section.closedByDefault then
+                    section.order = section.categorized and CategoryOrder(section.title, position) or (100 + position)
                     table.insert(ordered, section)
                 end
             end
+            table.sort(ordered, function(a, b) return a.order < b.order end)
             for _, group in ipairs(GROUPS) do
                 local section = byKey[expansion.id .. ":" .. group.key]
                 if section then
