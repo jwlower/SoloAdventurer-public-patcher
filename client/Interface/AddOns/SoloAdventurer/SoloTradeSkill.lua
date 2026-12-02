@@ -10,6 +10,9 @@
 --    Oils, Rods...), Alchemy's element transmutes under Elemental Transmutation (SoloAdventurerRecipeCategory in
 --    ReforgeRecipes.lua); SoloAdventurerCategoryOrder orders them among the profession's own headers.
 --  - "Skill-ups" checkbox: hide grey recipes that can no longer raise the skill.
+--  - Click a reagent of the selected recipe to jump to the recipe that makes it (headers open as needed; shift /
+--    ctrl clicks still link / dress up). Made by another profession: the tooltip and a chat line name it, from
+--    what that profession's window showed the last time it was open.
 -- Works by remapping the trade skill list indexes the Blizzard UI asks for, so the stock window draws it. The real
 -- headers are kept open (a closed one hides its recipes from the list) and only the virtual ones are shown.
 
@@ -40,6 +43,8 @@ local map = {}          -- shown index -> real index, or a virtual header { key,
 local shown = {}        -- real index -> shown index
 local headerKeys = {}   -- every virtual header key of the last build, for "expand / collapse all"
 local builtFor = {}     -- profession and real list size the map was built from
+local ownerExp = {}     -- real index -> key of the expansion header holding it (open or not)
+local ownerSection = {} -- real index -> section holding it (nil: hidden by the Skill-ups filter)
 
 local function Settings()
     return SoloAdventurerSettings
@@ -103,6 +108,8 @@ local function Rebuild()
     wipe(map)
     wipe(shown)
     wipe(headerKeys)
+    wipe(ownerExp)
+    wipe(ownerSection)
     builtFor.line = GetTradeSkillLine()
     builtFor.count = Real.GetNumTradeSkills()
 
@@ -164,6 +171,10 @@ local function Rebuild()
             local expOpen = IsOpen(expKey)
             for _, section in ipairs(ordered) do
                 headerKeys[#headerKeys + 1] = section.key
+                for _, real in ipairs(section.recipes) do
+                    ownerExp[real] = expKey
+                    ownerSection[real] = section
+                end
                 if expOpen then
                     map[#map + 1] = { key = section.key, title = SUB_INDENT .. section.title, closedByDefault = section.closedByDefault }
                     if IsOpen(section.key, section.closedByDefault) then
@@ -299,6 +310,231 @@ GameTooltip.SetTradeSkillItem = function(self, index, ...)
 end
 
 -------------------------------------------------------------------------------
+-- Click a reagent: jump to the recipe that makes it
+-------------------------------------------------------------------------------
+-- Recipes are matched by the item id in GetTradeSkillItemLink (never GetItemInfo). The client only has one trade
+-- skill list at a time, so other professions are remembered from the last time their window was open
+-- (SoloAdventurerSettings.recipeMakers[character][profession][item id] = recipe name; only ever added to).
+local producers = {}     -- item id -> real indexes of the recipes that make it, in the open profession
+local producersFor = {}  -- profession and real list size producers was scanned from
+
+local function Say(text)
+    DEFAULT_CHAT_FRAME:AddMessage("|cffffd100Profession window:|r " .. text)
+end
+
+local function ItemIdOf(link)
+    return link and tonumber(link:match("item:(%d+)"))
+end
+
+-- the open profession's own name, or nil for a linked (someone else's) list
+local function OwnProfession()
+    local name = GetTradeSkillLine()
+    if name and name ~= "UNKNOWN" and not (IsTradeSkillLinked and IsTradeSkillLinked()) then
+        return name
+    end
+end
+
+local function Makers()
+    local all = Settings().recipeMakers
+    if not all then
+        all = {}
+        Settings().recipeMakers = all
+    end
+    local key = (UnitName("player") or "?") .. "-" .. (GetRealmName() or "?")
+    all[key] = all[key] or {}
+    return all[key]
+end
+
+local function ScanProducers(force)
+    OpenRealHeaders()
+    local count = Real.GetNumTradeSkills()
+    if not force and producersFor.line == GetTradeSkillLine() and producersFor.count == count then
+        return
+    end
+    wipe(producers)
+    producersFor.line = GetTradeSkillLine()
+    producersFor.count = count
+    local profession = OwnProfession()
+    local remembered
+    if profession then
+        remembered = Makers()[profession] or {}
+        Makers()[profession] = remembered
+    end
+    for i = 1, count do
+        local name, kind = Real.GetTradeSkillInfo(i)
+        if name and kind ~= "header" then
+            local id = ItemIdOf(Real.GetTradeSkillItemLink(i))
+            if id then
+                producers[id] = producers[id] or {}
+                table.insert(producers[id], i)
+                if remembered then
+                    remembered[id] = name
+                end
+            end
+        end
+    end
+end
+
+-- What making reagent N of the selected recipe takes: { reagent, real (shown in some section), hidden (only
+-- behind the Skill-ups filter), filtered (recipe name: known here but out of the list), others = { {profession,
+-- recipe} } }, or nil when the player knows no recipe for it.
+local function Lookup(reagentIndex)
+    EnsureFresh()
+    local selected = Real.GetTradeSkillSelectionIndex()
+    if not selected or selected == 0 then
+        return
+    end
+    local itemId = ItemIdOf(Real.GetTradeSkillReagentItemLink(selected, reagentIndex))
+    if not itemId then
+        return
+    end
+    ScanProducers()
+    EnsureFresh()   -- the scan may have opened a real header
+    local found = { reagent = Real.GetTradeSkillReagentInfo(selected, reagentIndex) or "That reagent", others = {} }
+    for _, real in ipairs(producers[itemId] or {}) do
+        if real ~= selected then
+            if ownerSection[real] then
+                found.real = real
+                break
+            end
+            found.hidden = found.hidden or real
+        end
+    end
+    local profession = OwnProfession()
+    if not found.real and not found.hidden and profession then
+        local recipe = Makers()[profession] and Makers()[profession][itemId]
+        if recipe and recipe ~= Real.GetTradeSkillInfo(selected) then
+            found.filtered = recipe
+        end
+    end
+    for other, items in pairs(Makers()) do
+        if other ~= GetTradeSkillLine() and items[itemId] then
+            table.insert(found.others, { other, items[itemId] })
+        end
+    end
+    table.sort(found.others, function(a, b) return a[1] < b[1] end)
+    if found.real or found.hidden or found.filtered or #found.others > 0 then
+        return found
+    end
+end
+
+-- open the headers holding a real recipe, select it and scroll it into view
+local function ShowRecipe(real)
+    local section = ownerSection[real]
+    if not IsOpen(ownerExp[real]) then
+        SetOpen(ownerExp[real], true)
+    end
+    if not IsOpen(section.key, section.closedByDefault) then
+        SetOpen(section.key, true)
+    end
+    Rebuild()
+    local index = shown[real]
+    if not index then
+        return false
+    end
+    TradeSkillFrame_SetSelection(index)
+    TradeSkillFrame_Update()
+    local rows = TRADE_SKILLS_DISPLAYED or 8
+    local offset = FauxScrollFrame_GetOffset(TradeSkillListScrollFrame)
+    if index <= offset or index > offset + rows then
+        offset = math.max(0, math.min(index - math.ceil(rows / 2), #map - rows))
+        FauxScrollFrame_SetOffset(TradeSkillListScrollFrame, offset)
+        TradeSkillListScrollFrameScrollBar:SetValue(offset * (TRADE_SKILL_HEIGHT or 16))
+        TradeSkillFrame_Update()
+    end
+    return true
+end
+
+local function OthersText(others)
+    local parts = {}
+    for _, entry in ipairs(others) do
+        table.insert(parts, entry[1] .. " (" .. entry[2] .. ")")
+    end
+    return table.concat(parts, ", ")
+end
+
+-- true when the click was handled here
+local function ReagentClick(button)
+    local found = Lookup(button:GetID())
+    if not found then
+        return false
+    end
+    if found.real then
+        if not ShowRecipe(found.real) then
+            return false
+        end
+        GameTooltip:Hide()
+        local onEnter = button:IsVisible() and button:GetScript("OnEnter")
+        if onEnter then
+            onEnter(button)
+        end
+        return true
+    end
+    if found.hidden then
+        Say(found.reagent .. ": its recipe " .. (Real.GetTradeSkillInfo(found.hidden) or "")
+            .. " is hidden by the Skill-ups filter.")
+    elseif found.filtered then
+        Say(found.reagent .. ": its recipe " .. found.filtered .. " is hidden by the search or filters.")
+    else
+        Say(found.reagent .. " is made with " .. OthersText(found.others) .. ". Open that profession to craft it.")
+    end
+    return true
+end
+
+local function ReagentTooltip(button)
+    local found = Lookup(button:GetID())
+    if not found or GameTooltip:GetOwner() ~= button then
+        return
+    end
+    if found.real then
+        GameTooltip:AddLine("Click: show its recipe", 0.1, 1, 0.1)
+    elseif found.hidden then
+        GameTooltip:AddLine("Its recipe is hidden by the Skill-ups filter", 1, 0.5, 0.25)
+    elseif found.filtered then
+        GameTooltip:AddLine("Its recipe is hidden by the search or filters", 1, 0.5, 0.25)
+    end
+    for _, entry in ipairs(found.others) do
+        GameTooltip:AddLine("Made with " .. entry[1] .. ": " .. entry[2], 1, 0.82, 0, 1)
+    end
+    GameTooltip:Show()
+end
+
+local function HookReagentButtons()
+    for i = 1, (MAX_TRADE_SKILL_REAGENTS or 8) do
+        local button = _G["TradeSkillReagent" .. i]
+        if button and not button.soloReagentJump then
+            button.soloReagentJump = true
+            local original = button:GetScript("OnClick")
+            -- plain left click jumps; any modifier (shift = link, ctrl = dress up) keeps the stock behaviour
+            button:SetScript("OnClick", function(self, mouseButton, ...)
+                if mouseButton == "LeftButton" and not (IsShiftKeyDown() or IsControlKeyDown() or IsAltKeyDown()) then
+                    local ok, handled = pcall(ReagentClick, self)
+                    if ok and handled then
+                        return
+                    end
+                end
+                if original then
+                    return original(self, mouseButton, ...)
+                end
+            end)
+            button:HookScript("OnEnter", function(self)
+                pcall(ReagentTooltip, self)
+            end)
+        end
+    end
+end
+
+-- remember each profession's recipes when its window opens, for the "made with" hints in the others
+local recorder = CreateFrame("Frame")
+recorder:RegisterEvent("TRADE_SKILL_SHOW")
+recorder:SetScript("OnEvent", function(self)
+    self:SetScript("OnUpdate", function(frame)
+        frame:SetScript("OnUpdate", nil)
+        pcall(ScanProducers, true)
+    end)
+end)
+
+-------------------------------------------------------------------------------
 -- "Skill-ups" checkbox
 -------------------------------------------------------------------------------
 local function Refresh()
@@ -337,10 +573,12 @@ loader:RegisterEvent("ADDON_LOADED")
 loader:SetScript("OnEvent", function(self, event, addon)
     if addon == "Blizzard_TradeSkillUI" then
         CreateSkillUpCheckButton()
+        HookReagentButtons()
         self:UnregisterEvent("ADDON_LOADED")
     end
 end)
 if IsAddOnLoaded("Blizzard_TradeSkillUI") then
     CreateSkillUpCheckButton()
+    HookReagentButtons()
     loader:UnregisterEvent("ADDON_LOADED")
 end
